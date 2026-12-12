@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import initSqlJs, { type Database, type SqlValue } from 'sql.js';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DATA_DIR = path.resolve(__dirname, '../data');
 const DB_PATH = path.join(DATA_DIR, 'schema-cockpit.sqlite');
 
 let dbInstance: Database | null = null;
@@ -18,19 +20,24 @@ export function persistDb(): void {
   if (!dbInstance) return;
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const data = dbInstance.export();
-  fs.writeFileSync(DB_PATH, Buffer.from(data));
+  const tmpPath = `${DB_PATH}.tmp.${process.pid}`;
+  fs.writeFileSync(tmpPath, Buffer.from(data));
+  fs.renameSync(tmpPath, DB_PATH);
 }
 
 export function queryAll<T = Record<string, unknown>>(sql: string, params: SqlValue[] = []): T[] {
   const db = getDb();
   const stmt = db.prepare(sql);
-  stmt.bind(params);
-  const rows: T[] = [];
-  while (stmt.step()) {
-    rows.push(stmt.getAsObject() as T);
+  try {
+    stmt.bind(params);
+    const rows: T[] = [];
+    while (stmt.step()) {
+      rows.push(stmt.getAsObject() as T);
+    }
+    return rows;
+  } finally {
+    stmt.free();
   }
-  stmt.free();
-  return rows;
 }
 
 export function queryOne<T = Record<string, unknown>>(sql: string, params: SqlValue[] = []): T | null {
@@ -38,19 +45,46 @@ export function queryOne<T = Record<string, unknown>>(sql: string, params: SqlVa
   return rows.length > 0 ? rows[0] : null;
 }
 
-export function executeRun(sql: string, params: SqlValue[] = []): { lastInsertId: number; changes: number } {
+export function executeRun(
+  sql: string,
+  params: SqlValue[] = [],
+  options: { persist?: boolean } = {}
+): { lastInsertId: number; changes: number } {
   const db = getDb();
   const stmt = db.prepare(sql);
-  stmt.bind(params);
-  stmt.step();
-  stmt.free();
+  try {
+    stmt.bind(params);
+    stmt.step();
+  } finally {
+    stmt.free();
+  }
   const idRow = queryOne<{ id: number }>('SELECT last_insert_rowid() AS id');
   const changesRow = queryOne<{ c: number }>('SELECT changes() AS c');
-  persistDb();
+  if (options.persist !== false) {
+    persistDb();
+  }
   return {
     lastInsertId: Number(idRow?.id ?? 0),
     changes: Number(changesRow?.c ?? 0),
   };
+}
+
+export function runInTransaction<T>(fn: () => T): T {
+  const db = getDb();
+  db.run('BEGIN TRANSACTION');
+  try {
+    const result = fn();
+    db.run('COMMIT');
+    persistDb();
+    return result;
+  } catch (err) {
+    try {
+      db.run('ROLLBACK');
+    } catch {
+      // ignore rollback errors
+    }
+    throw err;
+  }
 }
 
 export function recordAuditLog(
@@ -59,7 +93,8 @@ export function recordAuditLog(
   action: string,
   targetName: string,
   detail: string,
-  operator = '曹杰'
+  operator = '曹杰',
+  options: { persist?: boolean } = {}
 ): void {
   const db = getDb();
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
@@ -67,10 +102,15 @@ export function recordAuditLog(
     `INSERT INTO audit_logs (entity_type, entity_id, action, target_name, detail, operator, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`
   );
-  stmt.bind([entityType, entityId, action, targetName, detail, operator, now]);
-  stmt.step();
-  stmt.free();
-  persistDb();
+  try {
+    stmt.bind([entityType, entityId, action, targetName, detail, operator, now]);
+    stmt.step();
+  } finally {
+    stmt.free();
+  }
+  if (options.persist !== false) {
+    persistDb();
+  }
 }
 
 function createSchema(db: Database): void {

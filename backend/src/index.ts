@@ -5,6 +5,12 @@ import { registerRoutes } from './routes.js';
 
 const PORT = Number(process.env.PORT ?? 8092);
 const HOST = process.env.HOST ?? '0.0.0.0';
+const ALLOWED_ORIGINS = (
+  process.env.ALLOWED_ORIGINS || 'http://localhost:9022,http://127.0.0.1:9022,https://calmjade.cn'
+)
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
 
 async function bootstrap() {
   await initDatabase();
@@ -16,7 +22,7 @@ async function bootstrap() {
   });
 
   await app.register(cors, {
-    origin: true,
+    origin: ALLOWED_ORIGINS,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   });
 
@@ -26,8 +32,12 @@ async function bootstrap() {
     app.log.error(error);
     const errObj = error as { statusCode?: number; message?: string };
     const statusCode = errObj.statusCode ?? 500;
+    const safeMessage =
+      statusCode >= 400 && statusCode < 500
+        ? errObj.message || '请求参数错误'
+        : '服务器内部错误，请稍后重试';
     reply.status(statusCode).send({
-      error: errObj.message || '服务器内部错误',
+      error: safeMessage,
     });
   });
 

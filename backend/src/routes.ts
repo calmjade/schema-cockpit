@@ -1,8 +1,10 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { generateCodeArtifacts } from './codegen.js';
-import { executeRun, getDb, persistDb, queryAll, queryOne, recordAuditLog } from './db.js';
+import { executeRun, getDb, queryAll, queryOne, recordAuditLog, runInTransaction } from './db.js';
 import type { AuditLog, Project, Requirement, SchemaColumn, SchemaTable } from './types.js';
+
+const ALLOWED_ENGINES = ['InnoDB', 'MyISAM', 'MEMORY'] as const;
 
 const createProjectSchema = z.object({
   name: z.string().min(1, '项目名称不能为空').max(100),
@@ -17,22 +19,22 @@ const createTableSchema = z.object({
   project_id: z.number().int().positive(),
   table_name: z.string().min(1, '表名不能为空').max(80).regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/, '表名仅支持字母、数字与下划线'),
   comment: z.string().max(200).default(''),
-  engine: z.string().max(32).default('InnoDB'),
+  engine: z.enum(ALLOWED_ENGINES).default('InnoDB'),
   module: z.string().max(64).default('核心域'),
 });
 
 const updateTableSchema = z.object({
   table_name: z.string().min(1).max(80).regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/).optional(),
   comment: z.string().max(200).optional(),
-  engine: z.string().max(32).optional(),
+  engine: z.enum(ALLOWED_ENGINES).optional(),
   module: z.string().max(64).optional(),
   project_id: z.number().int().positive().optional(),
 });
 
 const columnInputSchema = z.object({
   name: z.string().min(1, '字段名不能为空').max(80).regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/, '字段名仅支持字母、数字与下划线'),
-  data_type: z.string().min(1).max(40),
-  length: z.string().max(24).default(''),
+  data_type: z.string().min(1).max(32).regex(/^[A-Za-z][A-Za-z0-9_ ]{0,30}$/, '数据类型格式非法'),
+  length: z.string().max(16).regex(/^[0-9,\s]{0,16}$/, '字段长度仅允许数字和逗号').default(''),
   is_pk: z.union([z.number().int().min(0).max(1), z.boolean()]).transform((v) => (v ? 1 : 0)),
   is_nullable: z.union([z.number().int().min(0).max(1), z.boolean()]).transform((v) => (v ? 1 : 0)),
   default_val: z.string().max(120).default(''),
@@ -41,6 +43,17 @@ const columnInputSchema = z.object({
   ref_table: z.string().max(80).default(''),
   sort_order: z.number().int().optional(),
 });
+
+function parsePositiveInt(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
 
 const saveColumnsSchema = z.object({
   columns: z.array(columnInputSchema).min(1, '至少保留一个字段'),
@@ -200,14 +213,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     return reply.status(201).send(created);
   });
 
-  app.get('/api/tables', async (request) => {
+  app.get('/api/tables', async (request, reply) => {
     const query = request.query as { projectId?: string; q?: string };
     const conditions: string[] = [];
     const params: Array<string | number> = [];
 
     if (query.projectId && query.projectId !== 'all') {
+      const pid = parsePositiveInt(query.projectId);
+      if (pid === null) {
+        return reply.status(400).send({ error: '无效的 projectId 参数' });
+      }
       conditions.push('t.project_id = ?');
-      params.push(Number(query.projectId));
+      params.push(pid);
     }
     if (query.q && query.q.trim()) {
       conditions.push('(t.table_name LIKE ? OR t.comment LIKE ? OR t.module LIKE ?)');
@@ -242,12 +259,16 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/tables/:id', async (request, reply) => {
     const { id } = request.params as { id: string };
+    const tableId = parsePositiveInt(id);
+    if (tableId === null) {
+      return reply.status(400).send({ error: '无效的数据表 ID' });
+    }
     const table = queryOne<SchemaTable & { project_name: string }>(
       `SELECT t.*, p.name AS project_name
        FROM schema_tables t
        JOIN projects p ON p.id = t.project_id
        WHERE t.id = ?`,
-      [Number(id)]
+      [tableId]
     );
     if (!table) {
       return reply.status(404).send({ error: '数据表不存在' });
@@ -278,47 +299,58 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const now = nowString();
-    const res = executeRun(
-      `INSERT INTO schema_tables (project_id, table_name, comment, engine, module, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [data.project_id, data.table_name, data.comment, data.engine, data.module, now, now]
-    );
-
-    // Seed default id & created_at columns for immediate usability
-    const db = getDb();
-    const defaultCols = [
-      ['id', 'BIGINT', '20', 1, 0, 'AUTO_INCREMENT', 'PRIMARY', '主键ID', '', 1],
-      ['created_at', 'DATETIME', '', 0, 0, 'CURRENT_TIMESTAMP', 'NONE', '创建时间', '', 2],
-    ] as const;
-    for (const c of defaultCols) {
-      const stmt = db.prepare(
-        `INSERT INTO schema_columns (table_id, name, data_type, length, is_pk, is_nullable, default_val, index_type, comment, ref_table, sort_order)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    const newTableId = runInTransaction(() => {
+      const res = executeRun(
+        `INSERT INTO schema_tables (project_id, table_name, comment, engine, module, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [data.project_id, data.table_name, data.comment, data.engine, data.module, now, now],
+        { persist: false }
       );
-      stmt.bind([res.lastInsertId, ...c]);
-      stmt.step();
-      stmt.free();
-    }
-    persistDb();
 
-    recordAuditLog(
-      'TABLE',
-      res.lastInsertId,
-      'CREATE_TABLE',
-      data.table_name,
-      `在项目【${project.name}】中新建数据表 ${data.table_name} (${data.comment || '无备注'})`
-    );
+      // Seed default id & created_at columns for immediate usability
+      const db = getDb();
+      const defaultCols = [
+        ['id', 'BIGINT', '20', 1, 0, 'AUTO_INCREMENT', 'PRIMARY', '主键ID', '', 1],
+        ['created_at', 'DATETIME', '', 0, 0, 'CURRENT_TIMESTAMP', 'NONE', '创建时间', '', 2],
+      ] as const;
+      for (const c of defaultCols) {
+        const stmt = db.prepare(
+          `INSERT INTO schema_columns (table_id, name, data_type, length, is_pk, is_nullable, default_val, index_type, comment, ref_table, sort_order)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+        try {
+          stmt.bind([res.lastInsertId, ...c]);
+          stmt.step();
+        } finally {
+          stmt.free();
+        }
+      }
 
-    const created = queryOne<SchemaTable>('SELECT * FROM schema_tables WHERE id = ?', [res.lastInsertId]);
+      recordAuditLog(
+        'TABLE',
+        res.lastInsertId,
+        'CREATE_TABLE',
+        data.table_name,
+        `在项目【${project.name}】中新建数据表 ${data.table_name} (${data.comment || '无备注'})`,
+        '曹杰',
+        { persist: false }
+      );
+      return res.lastInsertId;
+    });
+
+    const created = queryOne<SchemaTable>('SELECT * FROM schema_tables WHERE id = ?', [newTableId]);
     const columns = queryAll<SchemaColumn>('SELECT * FROM schema_columns WHERE table_id = ? ORDER BY sort_order ASC', [
-      res.lastInsertId,
+      newTableId,
     ]);
     return reply.status(201).send({ ...created, columns });
   });
 
   app.put('/api/tables/:id', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const tableId = Number(id);
+    const tableId = parsePositiveInt(id);
+    if (tableId === null) {
+      return reply.status(400).send({ error: '无效的数据表 ID' });
+    }
     const existing = queryOne<SchemaTable>('SELECT * FROM schema_tables WHERE id = ?', [tableId]);
     if (!existing) {
       return reply.status(404).send({ error: '数据表不存在' });
@@ -333,21 +365,40 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const nextEngine = data.engine ?? existing.engine;
     const nextModule = data.module ?? existing.module;
     const nextProjectId = data.project_id ?? existing.project_id;
-    const now = nowString();
 
-    executeRun(
-      `UPDATE schema_tables
-       SET project_id = ?, table_name = ?, comment = ?, engine = ?, module = ?, updated_at = ?
-       WHERE id = ?`,
-      [nextProjectId, nextTableName, nextComment, nextEngine, nextModule, now, tableId]
+    if (data.project_id !== undefined) {
+      const targetProject = queryOne<Project>('SELECT id FROM projects WHERE id = ?', [nextProjectId]);
+      if (!targetProject) {
+        return reply.status(404).send({ error: '目标所属项目不存在' });
+      }
+    }
+    const dup = queryOne<{ id: number }>(
+      'SELECT id FROM schema_tables WHERE project_id = ? AND table_name = ? AND id != ?',
+      [nextProjectId, nextTableName, tableId]
     );
-    recordAuditLog(
-      'TABLE',
-      tableId,
-      'UPDATE_TABLE',
-      nextTableName,
-      `更新表元信息：模块=${nextModule}，引擎=${nextEngine}，备注=${nextComment}`
-    );
+    if (dup) {
+      return reply.status(409).send({ error: `项目内已存在同名表 ${nextTableName}` });
+    }
+
+    const now = nowString();
+    runInTransaction(() => {
+      executeRun(
+        `UPDATE schema_tables
+         SET project_id = ?, table_name = ?, comment = ?, engine = ?, module = ?, updated_at = ?
+         WHERE id = ?`,
+        [nextProjectId, nextTableName, nextComment, nextEngine, nextModule, now, tableId],
+        { persist: false }
+      );
+      recordAuditLog(
+        'TABLE',
+        tableId,
+        'UPDATE_TABLE',
+        nextTableName,
+        `更新表元信息：模块=${nextModule}，引擎=${nextEngine}，备注=${nextComment}`,
+        '曹杰',
+        { persist: false }
+      );
+    });
 
     const updated = queryOne<SchemaTable>('SELECT * FROM schema_tables WHERE id = ?', [tableId]);
     const columns = queryAll<SchemaColumn>('SELECT * FROM schema_columns WHERE table_id = ? ORDER BY sort_order ASC', [tableId]);
@@ -356,20 +407,30 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.delete('/api/tables/:id', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const tableId = Number(id);
+    const tableId = parsePositiveInt(id);
+    if (tableId === null) {
+      return reply.status(400).send({ error: '无效的数据表 ID' });
+    }
     const existing = queryOne<SchemaTable>('SELECT * FROM schema_tables WHERE id = ?', [tableId]);
     if (!existing) {
       return reply.status(404).send({ error: '数据表不存在' });
     }
-    executeRun('DELETE FROM schema_columns WHERE table_id = ?', [tableId]);
-    executeRun('DELETE FROM schema_tables WHERE id = ?', [tableId]);
-    recordAuditLog('TABLE', tableId, 'DELETE_TABLE', existing.table_name, `删除数据表 ${existing.table_name}`);
+    runInTransaction(() => {
+      executeRun('DELETE FROM schema_columns WHERE table_id = ?', [tableId], { persist: false });
+      executeRun('DELETE FROM schema_tables WHERE id = ?', [tableId], { persist: false });
+      recordAuditLog('TABLE', tableId, 'DELETE_TABLE', existing.table_name, `删除数据表 ${existing.table_name}`, '曹杰', {
+        persist: false,
+      });
+    });
     return { deleted: true, id: tableId };
   });
 
   app.post('/api/tables/:id/columns', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const tableId = Number(id);
+    const tableId = parsePositiveInt(id);
+    if (tableId === null) {
+      return reply.status(400).send({ error: '无效的数据表 ID' });
+    }
     const table = queryOne<SchemaTable>('SELECT * FROM schema_tables WHERE id = ?', [tableId]);
     if (!table) {
       return reply.status(404).send({ error: '数据表不存在' });
@@ -380,49 +441,61 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       return reply.status(400).send({ error: '字段定义校验失败', issues: parsed.error.issues });
     }
 
-    const db = getDb();
-    const delStmt = db.prepare('DELETE FROM schema_columns WHERE table_id = ?');
-    delStmt.bind([tableId]);
-    delStmt.step();
-    delStmt.free();
+    runInTransaction(() => {
+      const db = getDb();
+      const delStmt = db.prepare('DELETE FROM schema_columns WHERE table_id = ?');
+      try {
+        delStmt.bind([tableId]);
+        delStmt.step();
+      } finally {
+        delStmt.free();
+      }
 
-    parsed.data.columns.forEach((col, idx) => {
-      const stmt = db.prepare(
-        `INSERT INTO schema_columns
-         (table_id, name, data_type, length, is_pk, is_nullable, default_val, index_type, comment, ref_table, sort_order)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-      stmt.bind([
+      parsed.data.columns.forEach((col, idx) => {
+        const stmt = db.prepare(
+          `INSERT INTO schema_columns
+           (table_id, name, data_type, length, is_pk, is_nullable, default_val, index_type, comment, ref_table, sort_order)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+        try {
+          stmt.bind([
+            tableId,
+            col.name,
+            col.data_type.toUpperCase(),
+            col.length,
+            col.is_pk,
+            col.is_nullable,
+            col.default_val,
+            col.is_pk ? 'PRIMARY' : col.index_type,
+            col.comment,
+            col.ref_table,
+            col.sort_order ?? idx + 1,
+          ]);
+          stmt.step();
+        } finally {
+          stmt.free();
+        }
+      });
+
+      const now = nowString();
+      const updStmt = db.prepare('UPDATE schema_tables SET updated_at = ? WHERE id = ?');
+      try {
+        updStmt.bind([now, tableId]);
+        updStmt.step();
+      } finally {
+        updStmt.free();
+      }
+
+      recordAuditLog(
+        'COLUMN',
         tableId,
-        col.name,
-        col.data_type.toUpperCase(),
-        col.length,
-        col.is_pk,
-        col.is_nullable,
-        col.default_val,
-        col.is_pk ? 'PRIMARY' : col.index_type,
-        col.comment,
-        col.ref_table,
-        col.sort_order ?? idx + 1,
-      ]);
-      stmt.step();
-      stmt.free();
+        'SAVE_COLUMNS',
+        table.table_name,
+        `保存表 ${table.table_name} 的字段定义，共 ${parsed.data.columns.length} 个字段`,
+        '曹杰',
+        { persist: false }
+      );
     });
-
-    const now = nowString();
-    const updStmt = db.prepare('UPDATE schema_tables SET updated_at = ? WHERE id = ?');
-    updStmt.bind([now, tableId]);
-    updStmt.step();
-    updStmt.free();
-    persistDb();
-
-    recordAuditLog(
-      'COLUMN',
-      tableId,
-      'SAVE_COLUMNS',
-      table.table_name,
-      `保存表 ${table.table_name} 的字段定义，共 ${parsed.data.columns.length} 个字段`
-    );
 
     const savedCols = queryAll<SchemaColumn>(
       'SELECT * FROM schema_columns WHERE table_id = ? ORDER BY sort_order ASC, id ASC',
@@ -470,7 +543,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/tables/:id/codegen', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const tableId = Number(id);
+    const tableId = parsePositiveInt(id);
+    if (tableId === null) {
+      return reply.status(400).send({ error: '无效的数据表 ID' });
+    }
     const table = queryOne<SchemaTable>('SELECT * FROM schema_tables WHERE id = ?', [tableId]);
     if (!table) {
       return reply.status(404).send({ error: '数据表不存在' });
@@ -483,10 +559,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     return { table, columns, artifacts };
   });
 
-  app.get('/api/er-graph', async (request) => {
+  app.get('/api/er-graph', async (request, reply) => {
     const query = request.query as { projectId?: string };
     const filterByProject = Boolean(query.projectId && query.projectId !== 'all');
-    const projectIdNum = filterByProject ? Number(query.projectId) : null;
+    const projectIdNum = filterByProject ? parsePositiveInt(query.projectId) : null;
+    if (filterByProject && projectIdNum === null) {
+      return reply.status(400).send({ error: '无效的 projectId 参数' });
+    }
 
     const tables = filterByProject
       ? queryAll<SchemaTable & { project_name: string; project_code: string }>(
@@ -586,14 +665,18 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     return { nodes, edges };
   });
 
-  app.get('/api/requirements', async (request) => {
+  app.get('/api/requirements', async (request, reply) => {
     const query = request.query as { projectId?: string; status?: string };
     const conditions: string[] = [];
     const params: Array<string | number> = [];
 
     if (query.projectId && query.projectId !== 'all') {
+      const pid = parsePositiveInt(query.projectId);
+      if (pid === null) {
+        return reply.status(400).send({ error: '无效的 projectId 参数' });
+      }
       conditions.push('r.project_id = ?');
-      params.push(Number(query.projectId));
+      params.push(pid);
     }
     if (query.status && query.status !== 'all') {
       conditions.push('r.status = ?');
@@ -629,43 +712,48 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       return reply.status(404).send({ error: '所属项目不存在' });
     }
 
-    const countRow = queryOne<{ c: number }>('SELECT COUNT(*) AS c FROM requirements');
-    const autoCode = data.code ?? `REQ-2026-${String(Number(countRow?.c ?? 0) + 101).padStart(3, '0')}`;
+    const maxRow = queryOne<{ maxId: number }>('SELECT COALESCE(MAX(id), 0) AS maxId FROM requirements');
+    const autoCode = data.code ?? `REQ-${new Date().getFullYear()}-${String(Number(maxRow?.maxId ?? 0) + 101).padStart(3, '0')}`;
     const now = nowString();
 
-    const res = executeRun(
-      `INSERT INTO requirements
-       (project_id, code, title, priority, status, impacted_tables, assignee, target_version, description, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        data.project_id,
-        autoCode,
-        data.title,
-        data.priority,
-        data.status,
-        JSON.stringify(data.impacted_tables),
-        data.assignee,
-        data.target_version,
-        data.description,
-        now,
-        now,
-      ]
-    );
+    const reqId = runInTransaction(() => {
+      const res = executeRun(
+        `INSERT INTO requirements
+         (project_id, code, title, priority, status, impacted_tables, assignee, target_version, description, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          data.project_id,
+          autoCode,
+          data.title,
+          data.priority,
+          data.status,
+          JSON.stringify(data.impacted_tables),
+          data.assignee,
+          data.target_version,
+          data.description,
+          now,
+          now,
+        ],
+        { persist: false }
+      );
 
-    recordAuditLog(
-      'REQUIREMENT',
-      res.lastInsertId,
-      'CREATE_REQUIREMENT',
-      autoCode,
-      `新增研发需求【${data.title}】，状态：${data.status}，影响表：${data.impacted_tables.join(', ') || '待评估'}`,
-      data.assignee
-    );
+      recordAuditLog(
+        'REQUIREMENT',
+        res.lastInsertId,
+        'CREATE_REQUIREMENT',
+        autoCode,
+        `新增研发需求【${data.title}】，状态：${data.status}，影响表：${data.impacted_tables.join(', ') || '待评估'}`,
+        data.assignee,
+        { persist: false }
+      );
+      return res.lastInsertId;
+    });
 
     const created = queryOne<Record<string, unknown>>(
       `SELECT r.*, p.name AS project_name, p.code AS project_code
        FROM requirements r JOIN projects p ON p.id = r.project_id
        WHERE r.id = ?`,
-      [res.lastInsertId]
+      [reqId]
     );
     return reply.status(201).send(
       created
@@ -680,7 +768,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.patch('/api/requirements/:id', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const reqId = Number(id);
+    const reqId = parsePositiveInt(id);
+    if (reqId === null) {
+      return reply.status(400).send({ error: '无效的需求 ID' });
+    }
     const existing = queryOne<Record<string, unknown>>('SELECT * FROM requirements WHERE id = ?', [reqId]);
     if (!existing) {
       return reply.status(404).send({ error: '需求记录不存在' });
@@ -735,7 +826,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/audit-logs', async (request) => {
     const query = request.query as { limit?: string };
-    const limit = Math.min(Math.max(Number(query.limit ?? 50), 1), 200);
+    const parsedLimit = Number(query.limit);
+    const limit = Number.isFinite(parsedLimit) ? Math.min(Math.max(Math.trunc(parsedLimit), 1), 200) : 50;
     const items = queryAll<AuditLog>('SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?', [limit]);
     return { items };
   });
